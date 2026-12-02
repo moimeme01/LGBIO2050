@@ -20,7 +20,7 @@ import pyvista as pv
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider
 from matplotlib.colors import ListedColormap
-from scipy.ndimage import binary_opening, label, binary_erosion, binary_closing, generate_binary_structure
+from scipy.ndimage import binary_opening, label, binary_dilation, binary_erosion, binary_closing, generate_binary_structure
 from skimage.morphology import ball, disk
 
 
@@ -346,7 +346,7 @@ def make_segmentation(image):
 
 
 
-def find_brain(slice, previous_slice, in_brain):
+def find_brain(slice, previous_slice, in_brain, lobes):
     """
     Finding the brain for each slice. Basically the brain is the label that have the biggest overlap <=> that is continuous to the previous slice. 
 
@@ -370,29 +370,37 @@ def find_brain(slice, previous_slice, in_brain):
 
     if n <= 1 or not in_brain:  # We have only one or less soft-tissue component or, we are no longer in the brain (air, cables, neck, ...)
         return result_slice, 0
-
+    
     common_labels = labels[previous_slice.astype(bool)]
     overlaps = np.bincount(common_labels, minlength=n+1)[1:]
-
+    if lobes: 
+        # We will take the 2 or 3 bigger overlapping parts
+        print("There is a lobe")
+        result_slice[(labels > 0) & previous_slice.astype(bool)] = 1
+        return result_slice, np.count_nonzero(result_slice)
+            
     brain_label = np.argmax(overlaps) + 1
     result_slice[labels == brain_label] = 1
     
     # Check if size is increasing too much: 100% of increasing means that there is more than only the brain. Threshold choosen empirically
     if sizes[brain_label - 1]/np.count_nonzero(previous_slice) > 2:
         return  np.zeros(slice.shape, dtype=np.uint8), 0
+
+    
     
     return result_slice, sizes[brain_label - 1]
 
-def process_slice(z, length, return_volume, size_matrixes, soft_tissue_volume, prev_slice, in_brain):
+def process_slice(segmentation, z, length, return_volume, size_matrixes, soft_tissue_volume, prev_slice, in_brain):
     """
     This function computes the brain slice. Need to run all the script as segmentation is considered a global variable (not input in this funcction)
     """
     print(f"\rCalculating slice {z}/{length}", end="")
-    soft = segmentation[:, :, z] == 1
+    expanded_skull = binary_dilation(segmentation[:, :, z]==2, disk(2))
+    soft = (segmentation[:, :, z] == 1) & ~(expanded_skull)
     soft_erode = binary_erosion(soft, disk(5))    # So that the gap between zones will become more visible
     soft_closed = binary_closing(soft_erode, disk(5)) # To close the gaps
     soft_tissue_volume[:, :, z] = soft_closed
-    return_volume[:, :, z], size = find_brain(slice=soft_closed, previous_slice=prev_slice, in_brain=in_brain)
+    return_volume[:, :, z], size = find_brain(slice=soft_closed, previous_slice=prev_slice, in_brain=in_brain, lobes=z<85)
     size_matrixes[z] = size
     prev_slice = return_volume[:, :, z]
     if np.count_nonzero(return_volume[:, :, z].ravel()) == 0: # we have an empty slice => end of brain
@@ -400,7 +408,7 @@ def process_slice(z, length, return_volume, size_matrixes, soft_tissue_volume, p
     return return_volume, soft_tissue_volume, size_matrixes, prev_slice, in_brain
 
 
-def make_brain_mask(image):
+def make_brain_mask(image, segmentation):
     """
     finding the brain into the image. We use the segmentation calculated on the step 1 to consider only the soft tissues.
     To start, I put a slice of ones as previous slice, because at half the image, the brain is the largest label of the slice, then we go up or down taking the largest 
@@ -428,7 +436,7 @@ def make_brain_mask(image):
     
     ### Calculating the upper brain part
     for z_up in range(z_slice//2, z_slice, 1): # We take the upper part of the brain
-        brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(z_up, z_slice, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
+        brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(segmentation, z_up, z_slice, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
 
     ### Resetting ending variables
     in_brain = True
@@ -436,7 +444,7 @@ def make_brain_mask(image):
 
     ### Calculating bottom brain part
     for z_down in range(z_slice//2, -1, -1):
-        brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(z_down, z_slice, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
+        brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(segmentation, z_down, z_slice, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
 
     ### Displaying brain per slice, AI Generated, for debugging only
     planar_images([soft_tissues_volume, image, brain_volume], ["soft tissues image", "original image", "brain mask (returned)"], masks=[soft_tissues_volume, None, None], cmap="gray", bar_values=all_sizes, bar_ylabel="brain sizes in pixel")
@@ -483,7 +491,7 @@ if __name__ == '__main__':
 
     # %% Set paths and load CT
 
-    sub = "sub-02"
+    sub = "sub-03"
     ct_path = f"data/{sub}_CT.nii.gz"
 
     os.makedirs("output", exist_ok=True)
@@ -500,7 +508,7 @@ if __name__ == '__main__':
     
     # %% Task B: brain mask
 
-    brain_mask = make_brain_mask(ct)
+    brain_mask = make_brain_mask(ct, segmentation)
 
     task2_path = f"output/{sub}_task-2_brain-mask.nii.gz"
     save_nifti(brain_mask, task2_path, ct_path)
