@@ -20,8 +20,8 @@ import pyvista as pv
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider
 from matplotlib.colors import ListedColormap
-from scipy.ndimage import binary_opening, label, binary_dilation, binary_erosion, binary_closing, generate_binary_structure
-from skimage.morphology import ball, disk
+from scipy.ndimage import binary_opening, label, binary_dilation, binary_erosion, binary_closing, generate_binary_structure, binary_fill_holes
+from skimage.morphology import ball, disk, rectangle
 
 
 # Important values in HU. Source of the values (https://www.ncbi.nlm.nih.gov/books/NBK547721/)
@@ -375,26 +375,24 @@ def find_brain(slice, previous_slice, in_brain, lobes):
     overlaps = np.bincount(common_labels, minlength=n+1)[1:]
     if lobes: 
         # We will take the 2 or 3 bigger overlapping parts
-        print("There is a lobe")
         result_slice[(labels > 0) & previous_slice.astype(bool)] = 1
         return result_slice, np.count_nonzero(result_slice)
-            
+        
     brain_label = np.argmax(overlaps) + 1
     result_slice[labels == brain_label] = 1
     
     # Check if size is increasing too much: 100% of increasing means that there is more than only the brain. Threshold choosen empirically
     if sizes[brain_label - 1]/np.count_nonzero(previous_slice) > 2:
         return  np.zeros(slice.shape, dtype=np.uint8), 0
-
+    
     
     
     return result_slice, sizes[brain_label - 1]
 
-def process_slice(segmentation, z, length, return_volume, size_matrixes, soft_tissue_volume, prev_slice, in_brain):
+def process_slice(segmentation, z, return_volume, size_matrixes, soft_tissue_volume, prev_slice, in_brain):
     """
     This function computes the brain slice. Need to run all the script as segmentation is considered a global variable (not input in this funcction)
     """
-    print(f"\rCalculating slice {z}/{length}", end="")
     expanded_skull = binary_dilation(segmentation[:, :, z]==2, disk(2))
     soft = (segmentation[:, :, z] == 1) & ~(expanded_skull)
     soft_erode = binary_erosion(soft, disk(5))    # So that the gap between zones will become more visible
@@ -422,7 +420,6 @@ def make_brain_mask(image, segmentation):
     --------
         brain: A numpy array of dimensions (H, W, z) containing ones only where the brain is located.
     """
-    # TODO: Add a condition for a big increase even if not the end of the brain. 
 
     H, W, z_slice = image.shape
     print(f"Image has {z_slice} z slices")
@@ -436,7 +433,8 @@ def make_brain_mask(image, segmentation):
     
     ### Calculating the upper brain part
     for z_up in range(z_slice//2, z_slice, 1): # We take the upper part of the brain
-        brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(segmentation, z_up, z_slice, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
+        print(f"\rCalculating upper part: {z_up}/{z_slice//2}.", end="")
+        brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(segmentation, z_up, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
 
     ### Resetting ending variables
     in_brain = True
@@ -444,31 +442,43 @@ def make_brain_mask(image, segmentation):
 
     ### Calculating bottom brain part
     for z_down in range(z_slice//2, -1, -1):
-        brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(segmentation, z_down, z_slice, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
+        print(f"\rCalculating lower part: {z_slice//2 - z_down}/{z_slice//2}.", end="")
+        brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(segmentation, z_down, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
 
+    print("\n Dilating to fill the holes")
+    brain_volume = binary_dilation(brain_volume, ball(12))
+    print("Filling the holes")
+    brain_volume = binary_fill_holes(brain_volume, ball(6))
+    print("Eroding to resize slightly the brain")
+    brain_volume = binary_erosion(brain_volume, ball(9))
+    
     ### Displaying brain per slice, AI Generated, for debugging only
     planar_images([soft_tissues_volume, image, brain_volume], ["soft tissues image", "original image", "brain mask (returned)"], masks=[soft_tissues_volume, None, None], cmap="gray", bar_values=all_sizes, bar_ylabel="brain sizes in pixel")
     
     return brain_volume
 
-def electrode_mask(segmentation): 
-    electrodes = segmentation == 3
-    electrodes = binary_opening(electrodes, structure=ball(3)) # Thanks to this we have all the heads of the electrodes. 
-    electrodes = binary_closing(electrodes, structure=ball(2))
-    positions = np.transpose(electrodes.nonzero())
-    print(positions)
+def electrode_mask(segmentation, brain_vol): 
+    #electrodes = binary_opening(electrodes, structure=ball(3)) # Thanks to this we have all the heads of the electrodes. 
+    #electrodes = binary_closing(electrodes, structure=ball(2))
+    #positions = np.transpose(electrodes.nonzero())
+    #print(positions)
+    print(f"the brain have {np.count_nonzero(brain_vol)} non_zero points")
+    metal = segmentation == 3
+    in_brain_electrodes = metal & (brain_vol == 1)
+    skull_electrodes = metal & (segmentation == 2)
+    print(np.transpose(np.nonzero(in_brain_electrodes)))
+    
+    electrodes = in_brain_electrodes | skull_electrodes 
+    
+    in_brain_electrodes = binary_erosion(in_brain_electrodes, ball(1))
 
-    labels, n_components = label(electrodes, structure=generate_binary_structure(3, 2))
+
+    labels, n_components = label(in_brain_electrodes, structure=generate_binary_structure(3, 2))
     ids, count = np.unique(labels, return_counts=True)
     label_length = np.column_stack((ids, count)) # [[label_i, count_i], [...]]
     sizes = np.bincount(labels.ravel())[1:] # The sizes of the clusters
     print(np.sort(sizes))
-    small = sizes[sizes < 1000]        # leave out the giant component
-    
-    keeped_sizes = np.sort(sizes[(sizes > 0) & (sizes < 37000)])
-    for lab, cnt in label_length:
-        if cnt < keeped_sizes[0] or cnt > keeped_sizes[-1]:
-            labels[labels == lab] = 0
+
 
     # After this we have only the labels with the correct size
     
@@ -491,7 +501,7 @@ if __name__ == '__main__':
 
     # %% Set paths and load CT
 
-    sub = "sub-03"
+    sub = "sub-01"
     ct_path = f"data/{sub}_CT.nii.gz"
 
     os.makedirs("output", exist_ok=True)
@@ -508,7 +518,7 @@ if __name__ == '__main__':
     
     # %% Task B: brain mask
 
-    brain_mask = make_brain_mask(ct, segmentation)
+    brain_mask = load_nifti(f"output/{sub}_task-2_brain-mask.nii.gz")#make_brain_mask(ct, segmentation)
 
     task2_path = f"output/{sub}_task-2_brain-mask.nii.gz"
     save_nifti(brain_mask, task2_path, ct_path)
@@ -516,7 +526,7 @@ if __name__ == '__main__':
     # %% Task C: coordinates of the electrode contacts
 
     # TODO coordinates (task C)
-    electrode_positions = electrode_mask(segmentation=segmentation)
+    electrode_positions = electrode_mask(segmentation=segmentation, brain_vol=brain_mask)
 
     task3_path = f"output/{sub}_task-3_coordinates.npy"
     np.save(task3_path, electrode_positions[1])
@@ -537,7 +547,7 @@ if __name__ == '__main__':
     #interactive_plot(ct_path, segmentation_filepath=task1_path, shown_masks=[2])
 
     # Show brain mask
-    interactive_plot(ct_path, segmentation_filepath=task2_path)
+    #interactive_plot(ct_path, segmentation_filepath=task2_path)
 
     # Show contacts points
     interactive_plot(ct_path, points_filepath=task3_path)
