@@ -20,8 +20,8 @@ import pyvista as pv
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider
 from matplotlib.colors import ListedColormap
-from scipy.ndimage import binary_opening, label, binary_dilation, binary_erosion, binary_closing, generate_binary_structure, binary_fill_holes
-from skimage.morphology import ball, disk, rectangle
+from scipy.ndimage import gaussian_filter, center_of_mass, binary_opening, label, binary_dilation, binary_erosion, binary_closing, maximum_filter, binary_fill_holes, generate_binary_structure
+from skimage.morphology import ball, disk
 
 
 # Important values in HU. Source of the values (https://www.ncbi.nlm.nih.gov/books/NBK547721/)
@@ -29,6 +29,10 @@ from skimage.morphology import ball, disk, rectangle
 SOFT_TISSUES_THRESHOLD = -250 
 BONES_THRESHOLD = 300
 METAL_THRESHOLD = 3000
+
+SMOOTHING_SIGMA = 1.5   # in voxels, about the radius of one contact
+PEAK_RADIUS = 3         # in voxels, smaller than the spacing between two contacts
+
 
 
 colormap = ListedColormap(["black", "red", "white", "grey"])
@@ -457,7 +461,8 @@ def make_brain_mask(image, segmentation):
     
     return brain_volume
 
-def electrode_mask(segmentation, brain_vol): 
+
+def electrode_mask(segmentation, image,  brain_vol): 
     #electrodes = binary_opening(electrodes, structure=ball(3)) # Thanks to this we have all the heads of the electrodes. 
     #electrodes = binary_closing(electrodes, structure=ball(2))
     #positions = np.transpose(electrodes.nonzero())
@@ -465,37 +470,19 @@ def electrode_mask(segmentation, brain_vol):
     print(f"the brain have {np.count_nonzero(brain_vol)} non_zero points")
     metal = segmentation == 3
     in_brain_electrodes = metal & (brain_vol == 1)
-    skull_electrodes = metal & (segmentation == 2)
-    print(np.transpose(np.nonzero(in_brain_electrodes)))
+
+    in_brain_intensities = np.where(in_brain_electrodes, image, 0)
+    smoothed = gaussian_filter(in_brain_intensities, sigma=SMOOTHING_SIGMA)
+
+    filtered_intensities = maximum_filter(smoothed, footprint=ball(PEAK_RADIUS))
+    peaks = (smoothed == filtered_intensities) & in_brain_electrodes
     
-    electrodes = in_brain_electrodes | skull_electrodes 
-    
-    in_brain_electrodes = binary_erosion(in_brain_electrodes, ball(1))
+    labels, n_contacts = label(peaks, structure=generate_binary_structure(3, 3))
+    centres = center_of_mass(peaks, labels, range(1, n_contacts+1))
+    coordinates = np.rint(np.array(centres)).astype(int).reshape(-1, 3)
+    print(f"{len(coordinates)} peaks found")
 
-
-    labels, n_components = label(in_brain_electrodes, structure=generate_binary_structure(3, 2))
-    ids, count = np.unique(labels, return_counts=True)
-    label_length = np.column_stack((ids, count)) # [[label_i, count_i], [...]]
-    sizes = np.bincount(labels.ravel())[1:] # The sizes of the clusters
-    print(np.sort(sizes))
-
-
-    # After this we have only the labels with the correct size
-    
-
-    """plt.hist(small, bins=30)
-    plt.xlabel("sizes of smallest clusters")
-    plt.ylabel("count")
-    plt.show()"""
-
-    # Here below we assign each head of electrode to a label (BONUS question)
-    keep_positions = np.transpose(np.nonzero(labels))
-    result = []
-    for positions in keep_positions:
-        with_label = np.array([*positions, int(labels[positions[0]][positions[1]][positions[2]])])
-        result.append(with_label)
-
-    return electrodes, result
+    return coordinates
 
 if __name__ == '__main__':
 
@@ -526,10 +513,10 @@ if __name__ == '__main__':
     # %% Task C: coordinates of the electrode contacts
 
     # TODO coordinates (task C)
-    electrode_positions = electrode_mask(segmentation=segmentation, brain_vol=brain_mask)
+    electrode_positions = electrode_mask(segmentation=segmentation, image=ct, brain_vol=brain_mask)
 
     task3_path = f"output/{sub}_task-3_coordinates.npy"
-    np.save(task3_path, electrode_positions[1])
+    np.save(task3_path, electrode_positions)
 
 
     
