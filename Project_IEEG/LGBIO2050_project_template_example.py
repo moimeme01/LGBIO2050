@@ -14,15 +14,24 @@ replace the TODOs.
 """
 
 import os
+import threading
+import time
+import itertools
 import numpy as np
 import nibabel as nib
 import pyvista as pv
 import matplotlib.pyplot as plt
+from contextlib import contextmanager
+from datetime import datetime as dt
 from matplotlib.widgets import Slider
 from matplotlib.colors import ListedColormap
 from scipy.ndimage import gaussian_filter, center_of_mass, binary_opening, label, binary_dilation, binary_erosion, binary_closing, maximum_filter, binary_fill_holes, generate_binary_structure
+from scipy.spatial.distance import cdist
 from skimage.morphology import ball, disk
 
+#%%########################
+### Parameter defintion ###
+###########################
 
 # Important values in HU. Source of the values (https://www.ncbi.nlm.nih.gov/books/NBK547721/)
 
@@ -33,6 +42,11 @@ METAL_THRESHOLD = 3000
 SMOOTHING_SIGMA = 1.5   # in voxels, about the radius of one contact
 PEAK_RADIUS = 3         # in voxels, smaller than the spacing between two contacts
 
+MAX_ANGLE = 20
+MAX_COS = np.cos(np.radians(MAX_ANGLE))
+MAX_DISTANCE = 15
+LINE_TOLLERANCE = 2
+MERGE_GAP = 25.0 
 
 
 colormap = ListedColormap(["black", "red", "white", "grey"])
@@ -41,10 +55,9 @@ LABEL_CMAP = ListedColormap(["black"] + [plt.get_cmap("tab20")(i) for i in range
 BAR_COLOR = "tab:blue"        # bars of the size plot
 BAR_HIGHLIGHT = "tab:red"     # bar of the z slice shown by the slider
 
-
-
-# Tools and functions (feel free to add your own)
-
+#%%#########################################
+### File handle functions (load or save) ###
+############################################
 
 def load_nifti(path):
     """
@@ -92,6 +105,36 @@ def save_nifti(volume, output_path, ct_path, dtype=np.uint8):
     nii_img = nib.Nifti1Image(np.asarray(volume).astype(dtype), affine)
     nib.save(nii_img, output_path)
 
+#%%#########################################################
+### Visual functions (interractive plots, 2D plots, ...) ###
+############################################################
+
+@contextmanager
+def working(message):
+    """
+    AI generated
+
+    Show an animated message ("message .", "message ..", "message ...") while
+    the code inside the `with` block runs, then print the time it took.
+    """
+    stop = threading.Event()
+
+    def animate():
+        for dots in itertools.cycle([".  ", ".. ", "..."]):
+            if stop.is_set():
+                break
+            print(f"\r{message} {dots}", end="", flush=True)
+            time.sleep(0.4)
+
+    thread = threading.Thread(target=animate, daemon=True)
+    start = time.time()
+    thread.start()
+    try:
+        yield                                  # the code inside the `with` block runs here
+    finally:
+        stop.set()
+        thread.join()
+        print(f"\r{message}: done ({time.time() - start:.1f} s)")
 
 def interactive_plot(CT_filepath, segmentation_filepath=None, shown_masks=None,
                      points_filepath=None):
@@ -165,6 +208,7 @@ def interactive_plot(CT_filepath, segmentation_filepath=None, shown_masks=None,
 
     plotter.show()
     return
+
 
 
 def _remove_contour(cs):
@@ -276,6 +320,7 @@ def planar_images(images, titles, masks=None, cmap="gray", mask_color="yellow", 
                                 linewidth=1, alpha=0.6)
         ax_bar.set_xlim(-0.5, len(bar_values) - 0.5)
         ax_bar.set_xlabel("z slice")
+        ax_bar.set_title("Size of the brain mask before the dilation, hole filling and erosion.")
         ax_bar.set_ylabel(bar_ylabel)
         slider_rect = [0.2, 0.03, 0.6, 0.025]
     highlighted = [start]   # index of the currently highlighted bar
@@ -324,7 +369,81 @@ def planar_images(images, titles, masks=None, cmap="gray", mask_color="yellow", 
     plt.show()
     return z_slider
 
+def interactive_plot_electrodes(CT_filepath, points_filepath):
+    """
+    AI generated 
 
+    Open an interactive 3D view of the CT with the electrode contacts, and one
+    checkbox per electrode to show or hide it. An extra "All" checkbox shows or
+    hides every electrode at once.
+
+    Parameters
+    ----------
+    CT_filepath : str
+        Path to the CT NIfTI file.
+    points_filepath : str
+        Path to a .npy file of shape (n, 4): i, j, k, electrode label.
+    """
+    # CT volume, drawn almost transparent as in interactive_plot
+    CT = nib.load(CT_filepath).get_fdata(dtype=np.float32)
+    grid = pv.ImageData(dimensions=np.array(CT.shape) + 1)
+    grid.cell_data['CT'] = CT.ravel(order='F')
+    del CT
+
+    plotter = pv.Plotter(window_size=(1200, 900))
+    plotter.add_volume(grid, scalars='CT', cmap='gray', opacity=[0.0, 0.04],
+                       show_scalar_bar=False)
+
+    points = np.load(points_filepath)
+    if points.ndim != 2 or points.shape[1] != 4:
+        raise ValueError(f"Expected an array of shape (n, 4), got {points.shape}")
+
+    labels = np.unique(points[:, 3])
+    colors = plt.get_cmap('gist_rainbow', len(labels))
+
+    # Layout of the checkboxes, in pixels from the bottom-left corner
+    box_size, spacing, margin = 25, 32, 10
+    top = 900 - 60
+
+    actors, checkboxes = [], []
+    for row, lab in enumerate(labels):
+        color = colors(row)[:3]
+        electrode = points[points[:, 3] == lab, :3].astype(float)
+
+        actor = plotter.add_mesh(pv.PolyData(electrode), color=color,
+                                 point_size=12, render_points_as_spheres=True)
+        actors.append(actor)
+
+        # One checkbox per electrode, in the colour of the electrode.
+        # `a=actor` freezes the current actor in the callback (otherwise every
+        # checkbox would control the last electrode).
+        y = top - (row + 1) * spacing
+        checkbox = plotter.add_checkbox_button_widget(
+            lambda state, a=actor: a.SetVisibility(state),
+            value=True, position=(margin, y), size=box_size,
+            color_on=color, color_off='grey', background_color='white')
+        checkboxes.append(checkbox)
+        plotter.add_text(f"Electrode {lab:g} ({len(electrode)} contacts)",
+                         position=(margin + box_size + 10, y + 3), font_size=10)
+
+    def show_all(state):
+        """Show or hide every electrode, and tick or untick their checkboxes."""
+        for actor, checkbox in zip(actors, checkboxes):
+            actor.SetVisibility(state)
+            checkbox.GetRepresentation().SetState(int(state))
+
+    plotter.add_checkbox_button_widget(show_all, value=True,
+                                       position=(margin, top), size=box_size,
+                                       color_on='white', color_off='grey',
+                                       background_color='white')
+    plotter.add_text("All", position=(margin + box_size + 10, top + 3),
+                     font_size=10)
+
+    plotter.show()
+
+#%%###################
+### Main functions ###
+######################
 
 def make_segmentation(image):
     """
@@ -342,10 +461,16 @@ def make_segmentation(image):
             -> twos: for bones
             -> threes: for metal
     """
+    print("Segmenting the image...")
     result = np.zeros(image.shape, dtype=np.uint8) # Initialized as only air
     result[(image >= SOFT_TISSUES_THRESHOLD) & (image < BONES_THRESHOLD)] = 1 # HU for soft tissues
     result[(image >= BONES_THRESHOLD) & (image < METAL_THRESHOLD)] = 2 # HU for bones 
     result[image >= METAL_THRESHOLD] = 3 # HU for metal
+    print("Image segmented successfully. ")
+    print("The Ct scan have the following composition: ")
+    print(f"     -> {np.count_nonzero(result == 1)} soft tissues voxels")
+    print(f"     -> {np.count_nonzero(result == 2)} bone voxels")
+    print(f"     -> {np.count_nonzero(result == 3)} metal voxels")
     return result
 
 
@@ -353,12 +478,13 @@ def make_segmentation(image):
 def find_brain(slice, previous_slice, in_brain, lobes):
     """
     Finding the brain for each slice. Basically the brain is the label that have the biggest overlap <=> that is continuous to the previous slice. 
-
+    If there are lobes, we take all the pixels that overlaps the previous slice. Not only the biggest component.
     Inputs:
     -------
         -> slice: the current z slice to analyse
         -> previous slice: the previous slice (to compute the overlap)
         -> in_brain: If we are no longer in the brain we return 0:
+        -> lobes: a boolean value based on where we locate in the brain. Under a certain value, there are the frontal and both temporal lobes that needs to be taken into account.
     Outputs:
     --------
         -> result_slice: the current slice, a numpy matrix of shape (H, W), with ones where the brain is located.
@@ -378,7 +504,7 @@ def find_brain(slice, previous_slice, in_brain, lobes):
     common_labels = labels[previous_slice.astype(bool)]
     overlaps = np.bincount(common_labels, minlength=n+1)[1:]
     if lobes: 
-        # We will take the 2 or 3 bigger overlapping parts
+        # We select all the overlapping parts.
         result_slice[(labels > 0) & previous_slice.astype(bool)] = 1
         return result_slice, np.count_nonzero(result_slice)
         
@@ -395,7 +521,25 @@ def find_brain(slice, previous_slice, in_brain, lobes):
 
 def process_slice(segmentation, z, return_volume, size_matrixes, soft_tissue_volume, prev_slice, in_brain):
     """
-    This function computes the brain slice. Need to run all the script as segmentation is considered a global variable (not input in this funcction)
+    This function computes the brain slice. Need to run all the script as segmentation is considered a global variable (not input in this function)
+    TODO check the results if 2D or 3D lines 505 -> 509 (the process of the soft tissues)
+    Inputs:
+    -------
+        -> segmentation: A numpy array of shape (H, W, z) with the segmentation results from step 1
+        -> z: the z index of the current slice
+        -> return volume: the resulting (H, W, z) array that contains all the brain voxels
+        -> size_matrixes: An array of length z with all the sizes of the brain slices. 
+        -> soft_tissue_volume: the resulting soft tissues of the segmentation
+        -> prev_slice: The previous z slice of the brain 
+        -> in_brain: A boolean telling if we are in the brain or not, if not => put directly to 0 all the values in this slice.
+
+    Outputs:
+    --------
+        -> return_volume: the resulting (H, W, z) array that contains all the brain voxels, updated with current z slice
+        -> soft_tissue_volume: the resulting soft tissues of the segmentation, updated with current z slice
+        -> size_matrixes: An array of length z with all the sizes of the brain slices, updated with current z slice
+        -> prev_slice: the previous slice become the actual slice (ready for the next iteration.)
+        -> in_brain: A boolean telling if we are in the brain or not, updated with current z slice
     """
     expanded_skull = binary_dilation(segmentation[:, :, z]==2, disk(2))
     soft = (segmentation[:, :, z] == 1) & ~(expanded_skull)
@@ -412,7 +556,7 @@ def process_slice(segmentation, z, return_volume, size_matrixes, soft_tissue_vol
 
 def make_brain_mask(image, segmentation):
     """
-    finding the brain into the image. We use the segmentation calculated on the step 1 to consider only the soft tissues.
+    Finding the brain into the image. We use the segmentation calculated on the step 1 to consider only the soft tissues.
     To start, I put a slice of ones as previous slice, because at half the image, the brain is the largest label of the slice, then we go up or down taking the largest 
     label that overlap the previous one
 
@@ -426,7 +570,8 @@ def make_brain_mask(image, segmentation):
     """
 
     H, W, z_slice = image.shape
-    print(f"Image has {z_slice} z slices")
+
+    print("Finding the brain...")
 
     ### Variable initializations 
     brain_volume = np.zeros((H, W, z_slice), dtype=np.uint8)
@@ -437,8 +582,10 @@ def make_brain_mask(image, segmentation):
     
     ### Calculating the upper brain part
     for z_up in range(z_slice//2, z_slice, 1): # We take the upper part of the brain
-        print(f"\rCalculating upper part: {z_up}/{z_slice//2}.", end="")
+        print(f"\rCalculating upper part: slice {z_up}/{z_slice-1}.", end="")
         brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(segmentation, z_up, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
+    
+    print("\nUpper part: done")
 
     ### Resetting ending variables
     in_brain = True
@@ -446,28 +593,42 @@ def make_brain_mask(image, segmentation):
 
     ### Calculating bottom brain part
     for z_down in range(z_slice//2, -1, -1):
-        print(f"\rCalculating lower part: {z_slice//2 - z_down}/{z_slice//2}.", end="")
+        print(f"\rCalculating lower part: slice {z_down}/{z_slice-1}.  ", end="")
         brain_volume, soft_tissues_volume, all_sizes, prev_slice, in_brain = process_slice(segmentation, z_down, brain_volume, all_sizes, soft_tissues_volume, prev_slice, in_brain)
+    print("\nLower part: done")
 
-    print("\n Dilating to fill the holes")
-    brain_volume = binary_dilation(brain_volume, ball(12))
-    print("Filling the holes")
-    brain_volume = binary_fill_holes(brain_volume, ball(6))
-    print("Eroding to resize slightly the brain")
-    brain_volume = binary_erosion(brain_volume, ball(9))
+    # The 3 next values (12, 6 and 9) have been foound empirically
+    with working("Dilating to fill the holes") :
+        brain_volume = binary_dilation(brain_volume, ball(12))
+    with working("Filling the holes"):
+        brain_volume = binary_fill_holes(brain_volume, ball(6))
+    with working("Eroding to resize slightly the brain"):
+        brain_volume = binary_erosion(brain_volume, ball(9))
     
     ### Displaying brain per slice, AI Generated, for debugging only
+    print("You have to close the plots to continue.")
     planar_images([soft_tissues_volume, image, brain_volume], ["soft tissues image", "original image", "brain mask (returned)"], masks=[soft_tissues_volume, None, None], cmap="gray", bar_values=all_sizes, bar_ylabel="brain sizes in pixel")
-    
+    print(f"Brain found successfully with a total of {np.count_nonzero(brain_volume)} voxels")
     return brain_volume
 
 
 def electrode_mask(segmentation, image,  brain_vol): 
-    #electrodes = binary_opening(electrodes, structure=ball(3)) # Thanks to this we have all the heads of the electrodes. 
-    #electrodes = binary_closing(electrodes, structure=ball(2))
-    #positions = np.transpose(electrodes.nonzero())
-    #print(positions)
-    print(f"the brain have {np.count_nonzero(brain_vol)} non_zero points")
+    """
+    Takes all the metal voxels that are into the brain, then return 1 voxel per contact points. 
+    To do this, we take into accont the intensities of the voxels in the original image. the contacts are where there are peaks of intensity 
+    of the electrodes inside the brain. 
+    
+    Inputs:
+    -------
+        -> segmentation: A numpy array of dimensions (H, W, z) with the results of step 1
+        -> image: A numpy array of dimensions (H, W, z) coming from a CT scan of the head
+        -> brain_vol: A numpy array of dimensions (H, W, z) with ones only when we are in the brain (result of step 2).
+
+    Outputs:
+    --------
+        -> coordinates: a numpy array of shape (n, 3) with the contact points of each electrodes.
+    """
+    print("Finding the electrode contact points inside the brain...")
     metal = segmentation == 3
     in_brain_electrodes = metal & (brain_vol == 1)
 
@@ -480,45 +641,204 @@ def electrode_mask(segmentation, image,  brain_vol):
     labels, n_contacts = label(peaks, structure=generate_binary_structure(3, 3))
     centres = center_of_mass(peaks, labels, range(1, n_contacts+1))
     coordinates = np.rint(np.array(centres)).astype(int).reshape(-1, 3)
-    print(f"{len(coordinates)} peaks found")
+
+    print(f"{len(coordinates)} contact points found")
 
     return coordinates
+
+
+def bend_the_electrode(neighbours, points, a, b):
+    """
+    Helper function to define if a point bend the electrode more than 30 degrees or not
+
+    Inputs:
+        -> neighours: The neighbours of point a
+        -> points: all the contacts coordinates
+        -> a: actual point
+        -> b: next point to study
+    
+    Outputs:
+    --------
+        -> Bool: True if it bend the electrodes, False if the electrode remains straight
+
+    """
+
+    if not neighbours[a]:   # a have no neighbours => so the begin of an electrode
+        return False
+
+    prev_vector = points[a] - points[neighbours[a][0]]
+    next_vector = points[b] - points[a]
+    cosine = prev_vector @ next_vector / (np.linalg.norm(prev_vector) * np.linalg.norm(next_vector)) # from cos theta = a * b / (||a|| * ||b||)
+    if cosine < MAX_COS: 
+        return True
+    return False
+
+def best_fit_line(points):
+    """
+    Least-squares 3D line through a set of points. difference with LSD (Least Square Distance) is that svd compute the perpendicular distance instead of y-distance.
+    We then take the line that make the smallest distance between the points.
+    
+    Inputs:
+    -------
+        -> points: an 2D array with points coordinates 
+    Outputs:
+    --------
+        -> centre: the mean of the points
+        -> direction: A unit vector telling the direction of the line
+    """
+    centre = points.mean(axis=0)
+    _, _, vt = np.linalg.svd(points - centre)
+    return centre, vt[0]
+
+def distance_to_line(points, centre, direction):
+    """
+    Distance of each point to the line (centre, direction).
+    
+    Inputs:
+    -------
+        -> points: A (n, 3) array with the points coordinates. 
+        -> centre: The coordinate of the centre of the electrode
+        -> direction: A vector, with the direction of the line that fits the best the points.
+    Outputs:
+    --------
+        -> The distance between the points and the lines. 
+    """
+    v = points - centre
+    return np.linalg.norm(v - np.outer(v @ direction, direction), axis=1)
+
+def is_collinear(points, tolerance):
+    """
+    Check if all points are aligned within a certain tollerance, if true, we can later merge these points into one electrode.
+
+    Inputs:
+    -------
+        -> points: the point of two different labelled elcetrodes that could be one
+        -> tolerance: a float number telling how much we allow a point to be far from the line (in voxels)
+    Outputs:
+    --------
+        -> boolean: True if the points are within a certain tollerance of the line. 
+    """
+    if len(points) < 3: # Two points are always aligned
+        return True
+    # Else, calculate the best fit line then the distance between this line and the electrode line.
+
+    centre, direction = best_fit_line(points)
+    return distance_to_line(points, centre, direction).max() <= tolerance
+
+
+def identify_electrodes(contacts):
+    """
+    Label the different electrodes with one integer value. 
+    
+    Inputs:
+    -------
+        -> electrodes: An array of shape (n, 3), with all the contacts found in electrode_mask
+    Outputs:
+    --------
+        -> labelled electrodes: An array of shape (n, 4) with all the electrodes coordinates from contacts, with one additionnal 
+                                column that tell the label of the electrode
+    """
+    print("Trying to label the electrodes...")
+    distances = cdist(contacts, contacts)   # Get a matrix of dim n x n with all distances between all points
+
+    n, coord = contacts.shape
+    result = [[] for _ in range(n)]
+    chain = np.arange(n)
+
+    close = np.zeros_like(distances, dtype=bool)    #Array of closed contacts => they will belong to the same electrode
+
+    for i in range(0, n): 
+        for j in range(i+1, n):
+            close[i, j] = distances[i][j] <= MAX_DISTANCE
+
+    x, y = np.nonzero(close)
+    sorted_distances = np.argsort(distances[x, y])
+    sorted_x, sorted_y = x[sorted_distances], y[sorted_distances]
+    for a, b in zip(sorted_x, sorted_y):
+        if len(result[a]) == 2 or len(result[b]) == 2:         # a or b have already 2 neighbours
+            continue
+        if chain[a] == chain[b]:        # they are already connected
+            continue
+        if bend_the_electrode(neighbours=result, points=contacts, a=a, b=b) or bend_the_electrode(neighbours=result, points=contacts, a=b, b=a):
+            # Do they bend the electrode? If yes, go to the next one
+            continue
+
+        result[a].append(b)
+        result[b].append(a)
+        chain[chain == chain[b]] = chain[a]
+
+    # Up to here, we have chains only made of close enougth contacts (+- 20 chains). But other parameters needs to be taken into accounts: 
+    #   -> are two or more chains on the same line? if yes they are likely the same electrode
+    #   -> are two or more chains at a reasonable distance? if yes they are probably the same electrode but with a contact a little bit more spaced.
+    while True:
+        ids = np.unique(chain)
+        best = None
+        # comparing electrode A (indices are x) and electrode B (indices are y)
+        for x in range(len(ids)):
+            for y in range(x + 1, len(ids)):
+                x_idx = chain == ids[x]     # positions of electrode A
+                y_idx = chain == ids[y]     # positions of electrode B
+                gap = distances[np.ix_(x_idx, y_idx)].min()         # Select the smallest distance from all the contacts that are in A or B
+                if gap > MERGE_GAP:
+                    continue
+                if is_collinear(contacts[x_idx | y_idx], LINE_TOLLERANCE):
+                    best = (gap, ids[x], ids[y])
+        if best is None:
+            break
+        chain[chain == best[2]] = best[1]
+    
+    result = np.column_stack((contacts, chain))
+    result[:, 3] = np.unique(result[:, 3], return_inverse=True)[1]
+    print(f"{len(np.unique(chain))} electrodes labelled.")
+    return result
+
 
 if __name__ == '__main__':
 
     # %% Set paths and load CT
 
-    sub = "sub-01"
+    sub = "sub-03"
     ct_path = f"data/{sub}_CT.nii.gz"
 
     os.makedirs("output", exist_ok=True)
 
     ct = load_nifti(ct_path)
+    start_time = dt.now()
+    print(f"You just launched the image processing of subject: {sub[-2:]}.")
+    print("The estimated time is: a few minutes. You can go drink a coffee ;)")
+
     print("CT shape:", ct.shape)
 
     # %% Task A: preliminary segmentation
-
+    print("")
     segmentation = make_segmentation(ct)
 
     task1_path = f"output/{sub}_task-1_segmentation.nii.gz"
     save_nifti(segmentation, task1_path, ct_path)
     
     # %% Task B: brain mask
+    # To go faster, load the points from a previous working run with the following line:
+    #  load_nifti(f"output/{sub}_task-2_brain-mask.nii.gz")
 
-    brain_mask = load_nifti(f"output/{sub}_task-2_brain-mask.nii.gz")#make_brain_mask(ct, segmentation)
+    print("")
+    brain_mask = make_brain_mask(ct, segmentation)
 
     task2_path = f"output/{sub}_task-2_brain-mask.nii.gz"
     save_nifti(brain_mask, task2_path, ct_path)
 
     # %% Task C: coordinates of the electrode contacts
-
+    print("")
     # TODO coordinates (task C)
     electrode_positions = electrode_mask(segmentation=segmentation, image=ct, brain_vol=brain_mask)
-
+    print("")
+    electrodes_with_labels = identify_electrodes(electrode_positions)
     task3_path = f"output/{sub}_task-3_coordinates.npy"
-    np.save(task3_path, electrode_positions)
-
-
+    np.save(task3_path, electrodes_with_labels)
+    total_duration = dt.now() - start_time
+    print("")
+    print("All the process is done.")
+    print(f"Total time: {str(total_duration).split('.')[0]} (including the time you observed the planar brain graph)")
+    print("You will now see the interractive plots of all the different steps.")
     
     # %% Visualization function
 
@@ -528,15 +848,15 @@ if __name__ == '__main__':
     # Adjust the function arguments to control what is displayed.
 
     # Show soft-tissue mask
-    #interactive_plot( ct_path, segmentation_filepath=task1_path, shown_masks=[1])
+    interactive_plot( ct_path, segmentation_filepath=task1_path, shown_masks=[1])
 
     # Show bone and metal mask
-    #interactive_plot(ct_path, segmentation_filepath=task1_path, shown_masks=[2])
+    interactive_plot(ct_path, segmentation_filepath=task1_path, shown_masks=[2])
 
     # Show brain mask
-    #interactive_plot(ct_path, segmentation_filepath=task2_path)
+    interactive_plot(ct_path, segmentation_filepath=task2_path)
 
     # Show contacts points
-    interactive_plot(ct_path, points_filepath=task3_path)
+    interactive_plot_electrodes(ct_path, points_filepath=task3_path)
 
     
