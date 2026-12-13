@@ -53,6 +53,7 @@ colormap = ListedColormap(["black", "red", "white", "grey"])
 SOFT_TISSUES_CMAP = ListedColormap(["#D8C5C5", "#E5989B"])
 LABEL_CMAP = ListedColormap(["black"] + [plt.get_cmap("tab20")(i) for i in range(20)])
 BAR_COLOR = "tab:blue"        # bars of the size plot
+LINE_COLORS = ["tab:orange", "tab:green", "tab:purple"]   # extra series of the bar plot
 BAR_HIGHLIGHT = "tab:red"     # bar of the z slice shown by the slider
 
 #%%#########################################
@@ -248,10 +249,8 @@ def _label_slice(label_slice):
     label_slice = np.asarray(label_slice).astype(int)
     return np.where(label_slice > 0, (label_slice - 1) % n_colors + 1, 0)
 
-
-
 def planar_images(images, titles, masks=None, cmap="gray", mask_color="yellow", label_images=None,
-                  bar_values=None, bar_ylabel="value"):
+                  bar_values=None, bar_ylabel="value", bar_labels=None, bar_title=None):
     """
     AI-generated.
 
@@ -267,10 +266,15 @@ def planar_images(images, titles, masks=None, cmap="gray", mask_color="yellow", 
                    (LABEL_CMAP). If None, integer and boolean volumes (masks,
                    segmentations, outputs of label()) are treated as label
                    volumes, and float volumes (the CT) are shown in `cmap`.
-    bar_values   : optional 1D array, one value per z slice (bar_values[z]).
-                   If given, a bar plot is drawn under the images and the bar
-                   of the current z slice is highlighted.
+    bar_values   : optional 1D array, one value per z slice (bar_values[z]),
+                   or a list of such arrays to compare several series.
+                   If given, a plot is drawn under the images: the first series
+                   as bars (the bar of the current z slice is highlighted), the
+                   other series as lines on the same axes.
     bar_ylabel   : y-axis label of the bar plot.
+    bar_labels   : optional list of names, one per series, shown in the legend
+                   and in the title next to the values of the current slice.
+    bar_title    : optional title of the bar plot.
     """
     n = len(images)
     if masks is None:
@@ -294,8 +298,8 @@ def planar_images(images, titles, masks=None, cmap="gray", mask_color="yellow", 
         """Title with the slice number, plus the number of labels for label volumes."""
         if is_label:
             n_labels = np.count_nonzero(np.unique(image[:, :, slice]))
-            return f"{title} | Z {slice} | {n_labels} label(s)"
-        return f"{title} | Z {slice}"
+            return f"{title} \n | Z {slice} | {n_labels} label(s)"
+        return f"{title}\n | Z {slice}"
 
     bars, z_line = None, None
     if bar_values is None:
@@ -310,18 +314,39 @@ def planar_images(images, titles, masks=None, cmap="gray", mask_color="yellow", 
                               top=0.95, bottom=0.12)
         axes = np.array([fig.add_subplot(gs[0, i]) for i in range(n)])
         ax_bar = fig.add_subplot(gs[1, :])
-        bar_values = np.asarray(bar_values)
-        bars = ax_bar.bar(np.arange(len(bar_values)), bar_values, width=1.0,
-                          color=BAR_COLOR)
+        # one series (1D array) or several (list of 1D arrays)
+        if np.ndim(bar_values) == 1:
+            series = [np.asarray(bar_values)]
+        else:
+            series = [np.asarray(values) for values in bar_values]
+        names = bar_labels if bar_labels is not None else [None] * len(series)
+        x = np.arange(len(series[0]))
+
+        # first series: bars, the bar of the current slice is highlighted
+        bars = ax_bar.bar(x, series[0], width=1.0, color=BAR_COLOR, label=names[0])
         if start < len(bars):
             bars[start].set_color(BAR_HIGHLIGHT)
+        # other series: lines on the same axes, so the values can be compared directly
+        for values, name, color in zip(series[1:], names[1:], LINE_COLORS):
+            ax_bar.step(np.arange(len(values)), values, where="mid", color=color,
+                        linewidth=1.5, label=name)
         # vertical line: keeps the current slice visible even when its bar is 0
         z_line = ax_bar.axvline(start, color=BAR_HIGHLIGHT, linestyle="--",
                                 linewidth=1, alpha=0.6)
-        ax_bar.set_xlim(-0.5, len(bar_values) - 0.5)
+        ax_bar.set_xlim(-0.5, len(series[0]) - 0.5)
         ax_bar.set_xlabel("z slice")
-        ax_bar.set_title("Size of the brain mask before the dilation, hole filling and erosion.")
         ax_bar.set_ylabel(bar_ylabel)
+        if bar_labels is not None:
+            ax_bar.legend(loc="upper right")
+
+        def bar_plot_title(slice):
+            """Title of the bar plot, with the value of each series at the current slice."""
+            values = ", ".join(f"{name if name is not None else 'value'}: {v[slice]:g}"
+                               for name, v in zip(names, series) if slice < len(v))
+            prefix = f"{bar_title} | " if bar_title else ""
+            return f"{prefix}Z {slice} | {values}"
+
+        ax_bar.set_title(bar_plot_title(start))
         slider_rect = [0.2, 0.03, 0.6, 0.025]
     highlighted = [start]   # index of the currently highlighted bar
 
@@ -362,12 +387,14 @@ def planar_images(images, titles, masks=None, cmap="gray", mask_color="yellow", 
             if slice < len(bars):
                 bars[slice].set_color(BAR_HIGHLIGHT)
             z_line.set_xdata([slice, slice])
+            ax_bar.set_title(bar_plot_title(slice))
             highlighted[0] = slice
         fig.canvas.draw_idle()
 
     z_slider.on_changed(update)
     plt.show()
     return z_slider
+
 
 def interactive_plot_electrodes(CT_filepath, points_filepath):
     """
@@ -575,6 +602,7 @@ def make_brain_mask(image, segmentation):
 
     ### Variable initializations 
     brain_volume = np.zeros((H, W, z_slice), dtype=np.uint8)
+    result = np.zeros((H, W, z_slice), dtype=np.uint8)
     soft_tissues_volume = np.zeros((H, W, z_slice), dtype=np.uint8)
     all_sizes = np.zeros(z_slice)
     prev_slice = np.ones((H, W), dtype=np.uint8)
@@ -599,15 +627,23 @@ def make_brain_mask(image, segmentation):
 
     # The 3 next values (12, 6 and 9) have been foound empirically
     with working("Dilating to fill the holes") :
-        brain_volume = binary_dilation(brain_volume, ball(12))
+        result = binary_dilation(brain_volume, ball(12))
     with working("Filling the holes"):
-        brain_volume = binary_fill_holes(brain_volume, ball(6))
+        result = binary_fill_holes(result, ball(6))
     with working("Eroding to resize slightly the brain"):
-        brain_volume = binary_erosion(brain_volume, ball(9))
+        result = binary_erosion(result, ball(9))
+
+    all_sizes_after = [np.count_nonzero(result[:,:,k]) for k in range(0, z_slice)]
     
     ### Displaying brain per slice, AI Generated, for debugging only
     print("You have to close the plots to continue.")
-    planar_images([soft_tissues_volume, image, brain_volume], ["soft tissues image", "original image", "brain mask (returned)"], masks=[soft_tissues_volume, None, None], cmap="gray", bar_values=all_sizes, bar_ylabel="brain sizes in pixel")
+    planar_images(images=[segmentation==1, soft_tissues_volume, brain_volume, result], 
+                  titles=["Image segmentation \n(soft tissues)", "Soft tissues after \nthe pre-processing", "Brain mask \n(before post-processing)", "Brain mask \n(after post-processing)"], 
+                  masks=[None, soft_tissues_volume, None, None], 
+                  bar_values=[all_sizes, all_sizes_after], 
+                  bar_labels=["before post-processing", "after post-processing"],
+                  bar_title="brain sizes per slice", 
+                  bar_ylabel="# voxels")
     print(f"Brain found successfully with a total of {np.count_nonzero(brain_volume)} voxels")
     return brain_volume
 
